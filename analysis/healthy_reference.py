@@ -78,7 +78,8 @@ def load_healthy_recordings(directory: Path | None = None) -> list[pd.DataFrame]
     # When a specific directory is passed or an explicit env override is set,
     # strictly use that directory without falling back (respects tests/custom dirs).
     if directory is not None or override:
-        folder = Path(directory) if directory is not None else Path(override)
+        assert directory is not None or override is not None
+        folder = Path(directory) if directory is not None else Path(override or "")
         if not folder.is_dir():
             return []
         recordings: list[pd.DataFrame] = []
@@ -117,7 +118,7 @@ def load_healthy_recordings(directory: Path | None = None) -> list[pd.DataFrame]
     for f in candidate_folders:
         if not f.is_dir():
             continue
-        recordings: list[pd.DataFrame] = []
+        recordings = []
         for path in sorted(f.iterdir()):
             if path.suffix.lower() not in SUPPORTED or path.name.startswith(("~", ".")):
                 continue

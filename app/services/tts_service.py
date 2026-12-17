@@ -11,7 +11,7 @@ load_dotenv()
 
 # Set your preferred engine here or in the .env file
 # Options: "elevenlabs", "edge", "piper"
-DEFAULT_TTS_ENGINE = os.getenv("TTS_ENGINE", "edge")
+DEFAULT_TTS_ENGINE = os.getenv("TTS_ENGINE", "piper")
 
 # ---------------------------------------------------------
 # TEXT CLEANING FOR SPEECH (Removes markdown / asterisks)
@@ -127,10 +127,17 @@ def _speak_elevenlabs(text: str) -> tuple[str, str]:
         return audio_b64, "audio/mpeg"
     raise Exception(f"ElevenLabs Error: {response.text}")
 
+_edge_disabled = False
+
+
 def _speak_edge(text: str) -> tuple[str, str]:
     """Generates audio via Edge-TTS and returns (base64_string, content_type)"""
+    global _edge_disabled
+    if _edge_disabled:
+        raise RuntimeError("Edge-TTS disabled after upstream rejection")
+
     import edge_tts
-    
+
     async def generate_edge():
         communicate = edge_tts.Communicate(text, "en-US-AriaNeural")
         audio_data = b""
@@ -140,16 +147,21 @@ def _speak_edge(text: str) -> tuple[str, str]:
         return audio_data
 
     try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        loop = None
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
 
-    if loop and loop.is_running():
-        import concurrent.futures
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-            audio_bytes = pool.submit(lambda: asyncio.run(generate_edge())).result()
-    else:
-        audio_bytes = asyncio.run(generate_edge())
+        if loop and loop.is_running():
+            import concurrent.futures
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                audio_bytes = pool.submit(lambda: asyncio.run(generate_edge())).result()
+        else:
+            audio_bytes = asyncio.run(generate_edge())
+    except Exception as exc:
+        if "403" in str(exc):
+            _edge_disabled = True
+        raise
 
     audio_b64 = base64.b64encode(audio_bytes).decode("ascii")
     return audio_b64, "audio/mpeg"
@@ -181,7 +193,7 @@ def _speak_piper(text: str) -> tuple[str, str]:
 # ---------------------------------------------------------
 # MAIN EXPORT
 # ---------------------------------------------------------
-def generate_speech(text: str, engine: str = None) -> tuple[str, str]:
+def generate_speech(text: str, engine: str | None = None) -> tuple[str, str]:
     """
     Day 1 Agreement for /speak
     What goes in: Text

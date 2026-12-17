@@ -472,7 +472,10 @@ def handle_summary_statistics(
             arr = series.to_numpy()
             arr_clean = arr[~np.isnan(arr)]
             if len(arr_clean) == 0:
-                raise ToolExecutionError(f"No valid numeric data in {metric}")
+                raise ToolExecutionError(
+                    error_type="DATA_UNAVAILABLE",
+                    message=f"No valid numeric data in {metric}",
+                )
             
             rms_val = float(np.sqrt(np.mean(arr_clean ** 2)))
             p2p_val = float(arr_clean.max() - arr_clean.min())
@@ -820,12 +823,15 @@ def handle_baseline(
         result = compare_to_baseline(df, include_spectrum=False)
 
     sensors = [c for c in df.columns if str(c).startswith("Sensor_")] if df is not None else []
+    overall_flag = str(result.get("overall_flag", "unavailable"))
+    healthy_ref = result.get("healthy_reference")
+    freq_summary = healthy_ref.get("frequencies_hz", {}) if isinstance(healthy_ref, dict) else {}
     return {
         **result,
-        "status": _BASELINE_STATUS.get(result["overall_flag"], "Unavailable"),
+        "status": _BASELINE_STATUS.get(overall_flag, "Unavailable"),
         "sensors_evaluated": sensors,
         "deviation_ranking": result["deviations"],
-        "healthy_baseline_summary": result.get("healthy_reference", {}).get("frequencies_hz", {}),
+        "healthy_baseline_summary": freq_summary,
         "note": result["summary"],
     }
 
@@ -1057,10 +1063,9 @@ def _frequency_chart(df: pd.DataFrame, x_col: str, y_col: str, mode: str) -> Dic
     else:
         fig = plot_frequency_bars(result["deviations"])
         how = (
-            "The chart shows the first three bending frequencies: healthy (blue) against "
-            "uploaded (orange), one panel per mode, bars start at zero. The title of each "
-            "panel is the percent change; the black whisker on the healthy bar is the healthy "
-            "range (3 spreads); a red outline means the uploaded value is outside it."
+            "The graph displayed on screen plots the uploaded structure's percentage frequency shift "
+            "curve across bending modes f1, f2, and f3 over the shaded healthy safe band (0% dashed "
+            "baseline), marking Normal vs. Shifted modes with exact Hertz readings."
         )
         shown = "f1, f2, f3"
     return {

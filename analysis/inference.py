@@ -130,7 +130,7 @@ def predict(features, bundle: dict | None = None, top_k: int = 5) -> dict:
     damaged = p_damaged >= thr
     # rescale so the chosen threshold maps to 0.5: the confidence of the predicted class is then always >= 0.5
     p_adj = 0.5 * p_damaged / thr if p_damaged < thr else 0.5 + 0.5 * (p_damaged - thr) / (1.0 - thr)
-    result = {
+    result: dict[str, Any] = {
         "condition": "Damaged" if damaged else "Undamaged",
         "condition_confidence": p_adj if damaged else 1.0 - p_adj,
         "severity_mm": None,

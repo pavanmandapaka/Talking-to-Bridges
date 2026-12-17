@@ -45,6 +45,43 @@ vector_store = FAISSVectorStore()
 retriever = VectorRetriever(embedding_service=embedding_service, vector_store=vector_store)
 
 _uploaded_documents: dict[str, list["ChunkResponse"]] = {}
+_session_uploaded_files: set[Path] = set()
+_session_vdb_written: bool = False
+
+
+def reset_session_context() -> None:
+    """Clear active session uploads, embeddings, and temp uploaded files without touching original data/."""
+    global _session_vdb_written
+    _uploaded_documents.clear()
+    vector_store.index = None
+    vector_store.dimension = None
+    vector_store.metadata = []
+
+    for path in list(_session_uploaded_files):
+        try:
+            if path.exists() and path.is_file():
+                path.unlink()
+        except Exception as exc:
+            logger.debug("Could not remove session file %s: %s", path, exc)
+    _session_uploaded_files.clear()
+
+    if _session_vdb_written:
+        vdb_dir = Path(settings.VECTOR_DB_PATH)
+        for fname in ("index.faiss", "metadata.json"):
+            target = vdb_dir / fname
+            try:
+                if target.exists():
+                    target.unlink()
+            except Exception as exc:
+                logger.debug("Could not remove session index file %s: %s", target, exc)
+        _session_vdb_written = False
+
+
+@router.post("/api/session/reset")
+async def session_reset():
+    """Reset session documents and vector embeddings on page reload."""
+    reset_session_context()
+    return {"status": "reset"}
 
 
 class Message(BaseModel):
@@ -56,6 +93,7 @@ class ChatRequest(BaseModel):
         ..., min_length=1, description="User query or prompt message"
     )
     chat_history: list[Message] = Field(default_factory=list)
+    document_id: str | None = None
 
 
 class ChunkResponse(BaseModel):
@@ -167,6 +205,7 @@ async def upload(file: Annotated[UploadFile, File(...)]):
             clean_csv_name = f"{document_id}_{Path(file.filename).stem}.csv"
             clean_csv_path = DOCUMENTS_DIR / clean_csv_name
             clean_df.to_csv(clean_csv_path, index=False, date_format="%Y-%m-%d %H:%M:%S.%f")
+            _session_uploaded_files.add(clean_csv_path)
 
             # 3. Ingest clean CSV for RAG so the chat endpoint can query it
             clean_csv_bytes = clean_csv_path.read_bytes()
@@ -186,6 +225,7 @@ async def upload(file: Annotated[UploadFile, File(...)]):
             # 4. Also save the raw Excel bytes for audit trail
             file_path = DOCUMENTS_DIR / f"{document_id}_{safe_filename}"
             file_path.write_bytes(content)
+            _session_uploaded_files.add(file_path)
 
         elif suffix == ".csv":
             ingest_result = await asyncio.to_thread(
@@ -222,7 +262,10 @@ async def upload(file: Annotated[UploadFile, File(...)]):
     # For Excel uploads, file_path is already written inside the Excel branch above.
     if suffix not in _EXCEL_SUFFIXES:
         file_path.write_bytes(content)
+        _session_uploaded_files.add(file_path)
 
+    global _session_vdb_written
+    _session_vdb_written = True
     _uploaded_documents.clear()
     chunks = [
         ChunkResponse(
@@ -285,7 +328,7 @@ def _lexical_document_results(question: str, limit: int = 3) -> list[RetrievalRe
             scored.append(RetrievalResult(chunk=chunk, score=score))
     scored.sort(key=lambda result: (-result.score, result.chunk.chunk_id))
     if any(word in terms for word in {"summarize", "summary", "overview", "describe"}):
-        return scored
+        return scored[:max(limit, 4)]
     return scored[:limit]
 
 
@@ -340,8 +383,11 @@ async def transcribe_audio(audio: Annotated[UploadFile, File(...)]):
                 detail="Uploaded audio file is empty.",
             )
 
-        # Create a temporary file to save the incoming audio bytes
-        temp_fd, temp_path = tempfile.mkstemp(suffix=".wav")
+        # Preserve the uploaded audio format extension (.webm, .ogg, .wav, etc.) for Whisper
+        audio_ext = Path(audio.filename or "").suffix.lower()
+        if audio_ext not in {".wav", ".webm", ".ogg", ".mp3", ".m4a", ".flac"}:
+            audio_ext = ".webm"
+        temp_fd, temp_path = tempfile.mkstemp(suffix=audio_ext)
         with os.fdopen(temp_fd, "wb") as f:
             f.write(content)
             
@@ -387,8 +433,8 @@ async def speak(request: ChatRequest):
         return SpeakResponse(audio_base64=audio_b64, content_type=content_type)
     except Exception as e:
         logger.error(f"TTS Error: {e}")
-        # Fallback to silent wav if everything breaks
-        return SpeakResponse(audio_base64=_dummy_wav_base64(), content_type="audio/wav")
+        # Return empty audio_base64 so frontend client immediately uses its local speech synthesizer
+        return SpeakResponse(audio_base64="", content_type="")
 
 
 @router.post("/chat", response_model=ChatResponse)
@@ -413,14 +459,19 @@ async def chat(request: ChatRequest):
 
     try:
         # ------------------------------------------------------------------
-        # 1. Resolve active DataFrame from the last uploaded CSV/document
+        # 1. Resolve active DataFrame from requested or most recent uploaded CSV/document
         # ------------------------------------------------------------------
         from analysis.tools import data_access
         from analysis.dispatcher import dispatcher
 
         active_df = None
-        if _uploaded_documents:
-            doc_id = list(_uploaded_documents.keys())[0]
+        doc_id = None
+        if request.document_id and re.fullmatch(r"[A-Za-z0-9_-]+", request.document_id.strip()):
+            doc_id = request.document_id.strip()
+        elif _uploaded_documents:
+            doc_id = list(_uploaded_documents.keys())[-1]
+
+        if doc_id:
             # An Excel upload leaves two files: the raw workbook and the cleaned CSV.
             # Always load the cleaned CSV (Sensor_1..5 + Relative_Time_Sec), never the raw
             # headerless workbook; glob order alone is not reliable.
@@ -428,6 +479,12 @@ async def chat(request: ChatRequest):
                 DOCUMENTS_DIR.glob(f"{doc_id}_*"),
                 key=lambda path: (path.suffix.lower() != ".csv", path.name),
             )
+            if not matching_files and _uploaded_documents:
+                fallback_id = list(_uploaded_documents.keys())[-1]
+                matching_files = sorted(
+                    DOCUMENTS_DIR.glob(f"{fallback_id}_*"),
+                    key=lambda path: (path.suffix.lower() != ".csv", path.name),
+                )
             if matching_files:
                 try:
                     active_df = await asyncio.to_thread(
@@ -473,17 +530,9 @@ async def chat(request: ChatRequest):
             retrieved_chunks = _lexical_document_results(clean_message, limit=3)
 
         # ------------------------------------------------------------------
-        # 4. Merge contexts for the LLM prompt
+        # 4. Merge contexts for the LLM prompt (stay within TPM-safe budget)
         # ------------------------------------------------------------------
         context_blocks = []
-
-        if retrieved_chunks:
-            context_blocks.append(
-                "\n\n".join(
-                    f"[Source: {r.chunk.source_file}]\n{r.chunk.text}"
-                    for r in retrieved_chunks
-                )
-            )
 
         for dispatch_result in dispatch_results:
             if dispatch_result.status == "success":
@@ -497,6 +546,23 @@ async def chat(request: ChatRequest):
                     f"[Analytical Tool Error: {dispatch_result.tool_name}]\n"
                     f"{dispatch_result.message}"
                 )
+
+        if retrieved_chunks:
+            # Cap RAG source text so large CSV chunks do not blow past Groq TPM limits
+            max_rag_chars = 3000
+            rag_parts = []
+            used_chars = 0
+            for r in retrieved_chunks:
+                block = f"[Source: {r.chunk.source_file}]\n{r.chunk.text}"
+                remaining = max_rag_chars - used_chars
+                if remaining <= 120:
+                    break
+                if len(block) > remaining:
+                    block = block[: remaining - 3] + "..."
+                rag_parts.append(block)
+                used_chars += len(block)
+            if rag_parts:
+                context_blocks.append("\n\n".join(rag_parts))
 
         if context_blocks:
             context = "\n\n".join(context_blocks)
@@ -515,8 +581,8 @@ async def chat(request: ChatRequest):
         # 5. LLM generation
         # ------------------------------------------------------------------
         messages = [{"role": "system", "content": system_content}]
-        for msg in request.chat_history[-5:]:
-            messages.append({"role": msg.role, "content": msg.content})
+        for msg in request.chat_history[-4:]:
+            messages.append({"role": msg.role, "content": msg.content[:800]})
         messages.append({"role": "user", "content": user_content})
 
         answer = await llm_service.generate(messages)
@@ -625,12 +691,17 @@ async def analyze_csv(
         explanation = chart_data.get("explanation", "")
         fig_json = chart_data.get("plot_json", "{}")
 
-        # Calculate stats for speech
+        # Calculate stats for speech (drop coerced non-numeric values before formatting)
         valid_data = df.dropna(subset=[val_col]) if val_col in df.columns else pd.DataFrame()
-        if not valid_data.empty:
-            max_val = pd.to_numeric(valid_data[val_col], errors="coerce").max()
-            min_val = pd.to_numeric(valid_data[val_col], errors="coerce").min()
-            avg_val = pd.to_numeric(valid_data[val_col], errors="coerce").mean()
+        numeric_series = (
+            pd.to_numeric(valid_data[val_col], errors="coerce").dropna()
+            if not valid_data.empty
+            else pd.Series(dtype=float)
+        )
+        if not numeric_series.empty:
+            max_val = numeric_series.max()
+            min_val = numeric_series.min()
+            avg_val = numeric_series.mean()
             spoken_text = (
                 f"Here is the chart for {val_col} over {time_col}. "
                 f"The maximum value is {max_val:.2f}, "
@@ -639,9 +710,13 @@ async def analyze_csv(
             )
         else:
             spoken_text = "I couldn't find any valid numerical data to analyze."
-            
-        # Generate TTS audio
-        audio_base64_str, content_type = await asyncio.to_thread(generate_speech, spoken_text)
+
+        # Generate TTS audio cleanly; fallback to empty audio so chart still renders on TTS error
+        try:
+            audio_base64_str, content_type = await asyncio.to_thread(generate_speech, spoken_text)
+        except Exception as tts_err:
+            logger.error(f"Analyze CSV TTS error: {tts_err}")
+            audio_base64_str, content_type = "", ""
         
         return {
             "fig_json": fig_json,

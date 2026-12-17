@@ -186,30 +186,43 @@ def _tokenize(text: str) -> List[str]:
     return re.findall(r"[a-z0-9_]+", text.lower())
 
 
+_TIME_LIKE_COLS = {"relative_time_sec", "time", "timestamp", "datetime", "index"}
+
+
 def _extract_metric(tokens: List[str], df: Optional[pd.DataFrame]) -> Optional[str]:
     """Return the best matching metric column from the query tokens.
 
     Priority:
-    1. Any token that is a direct column name in df.
-    2. Any token matching a known alias.
-    3. First numeric column in df (fallback).
+    1. Adjacent spaced sensor phrases ('sensor 1' -> 'Sensor_1').
+    2. Any token matching a numeric column (case-insensitive) or known alias.
+    3. First non-time numeric column in df (fallback to first numeric column).
     """
-    # Build alias map from the actual df columns too
+    # Combine adjacent "sensor" + "<digit>" tokens (e.g. "sensor 1" -> "sensor_1").
+    candidates = list(tokens)
+    for idx in range(len(tokens) - 1):
+        if tokens[idx] == "sensor" and tokens[idx + 1].isdigit():
+            candidates.insert(0, f"sensor_{tokens[idx + 1]}")
+
     if df is not None:
         numeric_cols = list(df.select_dtypes(include=["number"]).columns)
-        for tok in tokens:
-            if tok in numeric_cols:
-                return tok
-            # Match via known aliases
-            alias = _SENSOR_ALIASES.get(tok)
-            if alias and alias in df.columns:
-                return alias
+        col_lookup = {str(col).lower(): str(col) for col in numeric_cols}
+        all_lookup = {str(col).lower(): str(col) for col in df.columns}
+        for tok in candidates:
+            low = tok.lower()
+            if low in col_lookup:
+                return col_lookup[low]
+            alias = _SENSOR_ALIASES.get(low)
+            if alias and alias.lower() in all_lookup:
+                return all_lookup[alias.lower()]
+        sensor_first = [col for col in numeric_cols if str(col).lower() not in _TIME_LIKE_COLS]
+        if sensor_first:
+            return sensor_first[0]
         if numeric_cols:
             return numeric_cols[0]
 
     # Fallback without a df
-    for tok in tokens:
-        alias = _SENSOR_ALIASES.get(tok)
+    for tok in candidates:
+        alias = _SENSOR_ALIASES.get(tok.lower())
         if alias:
             return alias
 
@@ -346,26 +359,24 @@ def _param_line(p: Dict[str, Any]) -> str:
 
 
 _ANSWER_GUIDE = (
-    "How to answer: use plain language for a non-expert, 3 to 6 sentences, and only the numbers "
-    "above. Say the condition and how sure the model is, name the main parameters and what "
-    "changed against healthy, give the severity, and mention one limit. Do not use the words "
-    "'tool' or 'JSON', and do not quote importance scores or 'spreads'. Only call a parameter "
-    "an indicator of damage when it is marked 'clearly different from healthy'; say small "
-    "changes marked 'within normal healthy variation' are normal. Do not claim that one "
-    "frequency change proves a particular crack size.\n"
-    "Report the direction of every change exactly as given above (higher or lower); in the lab "
-    "data a frequency can move either way when a crack is present, so never claim that damage "
-    "must lower a frequency, and do not explain the change with a physical cause unless the "
-    "numbers above support it.\n"
-    "Example (damaged): 'The beam looks damaged; the model is [X] percent sure. Its [feature] is "
-    "[Y] percent [higher/lower] than the healthy value, and the healthy comparison also flags "
-    "it as different. The estimated severity is [low/medium/high] (a [N] mm crack), with [Z] "
-    "percent confidence. This only applies to this lab beam.'\n"
-    "Example (healthy): 'The beam looks undamaged; the model is [X] percent sure, and the bending "
-    "frequencies are inside the healthy range. There is no severity because no damage was found. "
-    "Very small cracks near the free end can be hard to see, though.' Replace every [bracket] "
-    "with the real numbers above; never reuse example numbers."
+    "How to answer: be precise and to the point — default to 1 to 2 direct sentences answering ONLY "
+    "what the user asked, using only the numbers above. Do not volunteer severity, parameter lists, "
+    "or caveats unless the user asked for them or asked to elaborate/explain more.\n"
+    "If the user asks to elaborate, explain in detail, or asks a broad comparison question, give 3 to 5 "
+    "sentences covering the condition, confidence, key changed parameters against healthy, severity, "
+    "and one lab limit. Do not use the words 'tool' or 'JSON', and do not quote importance scores or "
+    "'spreads'. Only call a parameter an indicator of damage when marked 'clearly different from healthy'.\n"
+    "Report the direction of every change exactly as given above (higher or lower) without inventing "
+    "physical causes not in the numbers above.\n"
+    "Example concise answer: 'The beam appears damaged (about [X] percent confidence, high certainty "
+    "within the lab model).' OR 'The beam appears undamaged and within healthy variation.'\n"
+    "Replace every [bracket] with the real numbers above; never reuse example numbers."
 )
+
+
+def _format_confidence_pct(prob: Any) -> float:
+    """Cap displayed confidence at 99% since uncalibrated classifiers should not claim 100% certainty."""
+    return min(99.0, float(prob) * 100.0)
 
 
 def _model_result_summary(data: Dict[str, Any]) -> str:
@@ -386,11 +397,11 @@ def _model_result_summary(data: Dict[str, Any]) -> str:
 
     if data.get("model_available"):
         cc = data.get("condition_confidence")
-        conf = f" (confidence {cc * 100:.0f} percent)" if cc is not None else ""
+        conf = f" (confidence {_format_confidence_pct(cc):.0f} percent)" if cc is not None else ""
         lines.append(f"Condition (trained model): {data.get('condition')}{conf}")
         if data.get("condition") == "Damaged":
             sc = data.get("severity_confidence")
-            sconf = f" (confidence {sc * 100:.0f} percent)" if sc is not None else ""
+            sconf = f" (confidence {_format_confidence_pct(sc):.0f} percent)" if sc is not None else ""
             if data.get("severity_label"):
                 lines.append(f"Estimated severity: {data['severity_label']}{sconf}")
             else:

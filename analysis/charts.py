@@ -414,53 +414,123 @@ def plot_spectrum_overlay(
 
 
 def plot_frequency_bars(deviations: Sequence[dict], spreads: float = Z_LIMIT) -> go.Figure:
-    """f1, f2, f3: healthy value against the uploaded value, with the percentage change.
+    """Line & tolerance-band graph of f1..f3 % shift vs. healthy baseline (zero bars).
 
-    ``deviations`` is the Interface B list (feature, value, healthy_typical, healthy_spread,
-    change_percent, score). The black whisker on the healthy bar is the healthy range
-    (+/- ``spreads`` spreads). One panel per mode, each with its own scale.
-    Raises ValueError when f1..f3 are missing.
+    Plots a continuous frequency-shift curve across Modes 1-3 over a shaded
+    healthy tolerance band (`± spreads`), marking each mode clearly as Normal or Shifted
+    with exact uploaded vs. healthy Hz values.
     """
     by_name = {d["feature"]: d for d in deviations}
     keys = [k for k in ("f1_hz", "f2_hz", "f3_hz") if k in by_name]
     if not keys:
         raise ValueError("No frequency values (f1-f3) are available to chart.")
-    titles = []
-    for k in keys:
-        d = by_name[k]
-        titles.append(f"Mode {k[1]}: {d['change_percent']:+.1f}%")
-    fig = make_subplots(rows=1, cols=len(keys), subplot_titles=titles, horizontal_spacing=0.09)
-    for i, k in enumerate(keys, start=1):
-        d = by_name[k]
-        outside = abs(d["score"]) > spreads
-        fig.add_trace(
-            go.Bar(
-                x=["Healthy"], y=[d["healthy_typical"]], name="Healthy", marker_color=HEALTHY_COLOR,
-                error_y={"type": "constant", "value": spreads * d["healthy_spread"], "color": "black", "thickness": 1.5},
-                text=[f"{d['healthy_typical']:.2f}"], textposition="inside", insidetextanchor="middle",
-                legendgroup="h", showlegend=i == 1,
-                hovertemplate=f"Healthy {k}: %{{y:.3f}} Hz<extra></extra>",
-            ),
-            row=1, col=i,
+
+    ordered = [by_name[k] for k in keys]
+    x_labels = [f"Mode {k[1]} (f{k[1]})" for k in keys]
+    shifts = [float(d["change_percent"]) for d in ordered]
+    outside_flags = [abs(d["score"]) > spreads for d in ordered]
+    marker_colors = ["#ff5c5c" if out else "#00e5a0" for out in outside_flags]
+    status_tags = ["Shifted" if out else "Normal" for out in outside_flags]
+    tol_pcts = [
+        (spreads * float(d["healthy_spread"]) / max(float(d["healthy_typical"]), 1e-6)) * 100.0
+        for d in ordered
+    ]
+
+    fig = go.Figure()
+    # Shaded healthy tolerance zone (+/- spreads)
+    fig.add_trace(
+        go.Scatter(
+            x=x_labels,
+            y=tol_pcts,
+            mode="lines",
+            line={"width": 0},
+            showlegend=False,
+            hoverinfo="skip",
         )
-        fig.add_trace(
-            go.Bar(
-                x=["Uploaded"], y=[d["value"]], name="Uploaded", marker_color=TEST_COLOR,
-                marker_line={"width": 3 if outside else 0, "color": "#a02020"},
-                text=[f"{d['value']:.2f}"], textposition="inside", insidetextanchor="middle",
-                legendgroup="t", showlegend=i == 1,
-                hovertemplate=f"Uploaded {k}: %{{y:.3f}} Hz<extra></extra>",
-            ),
-            row=1, col=i,
-        )
-        top = max(d["healthy_typical"] + spreads * d["healthy_spread"], d["value"])
-        fig.update_yaxes(range=[0, top * 1.12], row=1, col=i)  # bars start at zero
-    fig.update_layout(
-        title="First three bending frequencies: healthy vs uploaded (Hz)",
-        height=450, barmode="group", showlegend=True,
-        legend={"orientation": "h", "y": -0.12, "yanchor": "top", "x": 0.5, "xanchor": "center"},
     )
-    fig.update_yaxes(title_text="Frequency (Hz)", row=1, col=1)
+    fig.add_trace(
+        go.Scatter(
+            x=x_labels,
+            y=[-t for t in tol_pcts],
+            mode="lines",
+            line={"width": 0},
+            fill="tonexty",
+            fillcolor="rgba(0, 229, 160, 0.14)",
+            name="Healthy Safe Band",
+            hoverinfo="skip",
+        )
+    )
+    # Healthy 0% baseline line
+    fig.add_trace(
+        go.Scatter(
+            x=x_labels,
+            y=[0.0] * len(x_labels),
+            mode="lines+markers",
+            name="Healthy Baseline (0%)",
+            line={"color": "#64748b", "dash": "dash", "width": 1.8},
+            marker={"size": 7, "color": "#64748b"},
+            customdata=[float(d["healthy_typical"]) for d in ordered],
+            hovertemplate="Healthy %{x}: %{customdata:.2f} Hz (0.0%)<extra></extra>",
+        )
+    )
+    # Uploaded structure frequency-shift curve
+    fig.add_trace(
+        go.Scatter(
+            x=x_labels,
+            y=shifts,
+            mode="lines+markers",
+            name="Uploaded Recording",
+            line={"color": "#38bdf8", "width": 3, "shape": "spline"},
+            marker={
+                "size": 13,
+                "color": marker_colors,
+                "line": {"width": 2, "color": "#0f172a"},
+            },
+            customdata=[
+                (d["healthy_typical"], d["value"], d["change_percent"], tag)
+                for d, tag in zip(ordered, status_tags)
+            ],
+            hovertemplate=(
+                "%{x} — %{customdata[3]}<br>"
+                "Uploaded: %{customdata[1]:.2f} Hz<br>"
+                "Healthy: %{customdata[0]:.2f} Hz<br>"
+                "Shift: %{customdata[2]:+.1f}%<extra></extra>"
+            ),
+        )
+    )
+
+    min_y = min(shifts + [-t for t in tol_pcts] + [0.0])
+    max_y = max(shifts + tol_pcts + [0.0])
+    span = max(abs(max_y - min_y), 3.5)
+    for x_lbl, s_val, d, tag, out in zip(x_labels, shifts, ordered, status_tags, outside_flags):
+        go_above = s_val >= 0
+        fig.add_annotation(
+            x=x_lbl,
+            y=s_val,
+            text=f"{d['change_percent']:+.1f}% {tag} ({d['value']:.2f} Hz)",
+            yshift=22 if go_above else -22,
+            showarrow=False,
+            font={"color": "#ffb4b4" if out else "#a7f3d0", "size": 12},
+        )
+
+    n_shifted = sum(1 for out in outside_flags if out)
+    subtitle = (
+        f"{n_shifted} of {len(keys)} mode(s) shifted outside healthy band"
+        if n_shifted
+        else "All modes within healthy variation"
+    )
+    fig.update_layout(
+        title=f"<b>Bending Frequency Shift Curve vs. Healthy Baseline</b><br><sup>{subtitle}</sup>",
+        xaxis={"title": "Bending Mode", "automargin": True},
+        yaxis={
+            "title": "% Shift from Healthy (0% = Healthy)",
+            "range": [min_y - span * 0.38, max_y + span * 0.38],
+            "automargin": True,
+        },
+        height=400,
+        margin={"t": 80, "l": 70, "r": 45, "b": 65},
+        legend={"orientation": "h", "y": -0.22, "yanchor": "top", "x": 0.5, "xanchor": "center"},
+    )
     return fig
 
 

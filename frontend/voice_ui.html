@@ -184,7 +184,7 @@
         #chat-log {
             width: 90%;
             max-width: 650px;
-            height: 450px;
+            height: 400px;
             overflow-y: auto;
             background: var(--bg-card);
             border-radius: 10px;
@@ -193,6 +193,25 @@
             font-size: 14px;
             border: 1px solid var(--border-color);
         }
+
+        .text-query-bar {
+            display: flex;
+            gap: 8px;
+            width: 90%;
+            max-width: 650px;
+            margin-bottom: 10px;
+        }
+        .text-query-bar input {
+            flex: 1;
+            background: var(--bg-card);
+            color: var(--text-main);
+            border: 1px solid var(--border-color);
+            border-radius: 8px;
+            padding: 9px 12px;
+            font-size: 13px;
+            outline: none;
+        }
+        .text-query-bar input:focus { border-color: var(--accent-blue); }
 
         .user-msg { color: var(--accent-green); margin-bottom: 10px; line-height: 1.4; }
         .ai-msg { color: var(--accent-blue); margin-bottom: 12px; border-bottom: 1px solid #282c37; padding-bottom: 8px; line-height: 1.4; }
@@ -226,7 +245,7 @@
             .av-listening .av-glow, .av-thinking .av-glow, .av-speaking .av-glow, .av-thinking .av-dots circle { animation: none; }
         }
     </style>
-    <script src="https://cdn.plot.ly/plotly-latest.min.js"></script>
+    <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
 </head>
 <body>
 
@@ -306,7 +325,12 @@
     </div>
 
     <div id="status">Click the avatar (or orb) to start</div>
-    
+
+    <div class="text-query-bar">
+        <input type="text" id="text-query-input" placeholder="Or type a question (e.g. 'elaborate on that', 'what is the severity?')..." onkeydown="if(event.key==='Enter'){submitTextQuery();}">
+        <button id="text-send-btn" onclick="submitTextQuery()" class="upload-btn">Ask</button>
+    </div>
+
     <div id="chat-log"></div>
 
     <script>
@@ -330,6 +354,20 @@
             return safe;
         }
         
+        async function safeParseJson(res) {
+            const text = await res.text();
+            if (!text) return {};
+            try {
+                return JSON.parse(text);
+            } catch (_) {
+                return { detail: text };
+            }
+        }
+
+        function extractErrorMessage(data, fallback) {
+            return data.error?.message || data.detail || fallback;
+        }
+
         let mediaRecorder;
         let audioChunks = [];
         let isSystemActive = false;
@@ -337,9 +375,82 @@
         let silenceTimer;
         let isRecording = false;
         let currentAudio = null;
+        let currentAudioUrl = null;
         let localStream = null;
+        let micAudioContext = null;
+        let micScriptNode = null;
         let activeDocId = null;
         let activeDocContext = "";
+        let chatHistory = [];
+        let playbackToken = 0;
+        let isPageUnloading = false;
+
+        window.addEventListener('beforeunload', () => {
+            isPageUnloading = true;
+            playbackToken++;
+            clearTimeout(silenceTimer);
+            releaseAudioResources();
+            if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+        });
+
+        function renderPlotlyChart(plotId, figObj) {
+            const plotEl = document.getElementById(plotId);
+            const rawLayout = figObj?.layout || {};
+            const targetHeight = Math.min(540, Math.max(390, Number(rawLayout.height) || 400));
+            if (plotEl) {
+                plotEl.style.height = targetHeight + "px";
+                plotEl.style.background = "#141822";
+                plotEl.style.border = "1px solid #2b3242";
+                plotEl.style.borderRadius = "10px";
+                plotEl.style.padding = "8px";
+                plotEl.style.boxSizing = "border-box";
+            }
+
+            // Convert WebGL scattergl traces to SVG scatter so graphs stay visible when scrolled or after stopping
+            const normalizedData = (figObj?.data || []).map(tr =>
+                tr && tr.type === 'scattergl' ? { ...tr, type: 'scatter' } : tr
+            );
+
+            // Harmonize chart layout with the dark UI and prevent title/axis clipping
+            const baseMargin = rawLayout.margin || {};
+            const darkLayout = {
+                ...rawLayout,
+                height: targetHeight - 18,
+                paper_bgcolor: "#141822",
+                plot_bgcolor: "#181d29",
+                font: { ...(rawLayout.font || {}), color: "#e6edf3", size: 12 },
+                margin: {
+                    t: Math.max(76, Number(baseMargin.t) || 76),
+                    r: Math.max(36, Number(baseMargin.r) || 36),
+                    l: Math.max(66, Number(baseMargin.l) || 66),
+                    b: Math.max(68, Number(baseMargin.b) || 68),
+                },
+            };
+
+            Object.keys(darkLayout).forEach((key) => {
+                if (/^[xy]axis\d*$/.test(key) && darkLayout[key] && typeof darkLayout[key] === 'object') {
+                    darkLayout[key] = {
+                        gridcolor: "rgba(255,255,255,0.08)",
+                        zerolinecolor: "rgba(255,255,255,0.20)",
+                        automargin: true,
+                        ...darkLayout[key],
+                    };
+                }
+            });
+            if (!darkLayout.xaxis) darkLayout.xaxis = { gridcolor: "rgba(255,255,255,0.08)", automargin: true };
+            if (!darkLayout.yaxis) darkLayout.yaxis = { gridcolor: "rgba(255,255,255,0.08)", automargin: true };
+
+            if (Array.isArray(darkLayout.shapes)) {
+                darkLayout.shapes = darkLayout.shapes.map((s) => {
+                    if (s && s.line && (s.line.color === "#333333" || s.line.color === "black")) {
+                        return { ...s, line: { ...s.line, color: "#94a3b8" } };
+                    }
+                    return s;
+                });
+            }
+
+            Plotly.newPlot(plotId, normalizedData, darkLayout, { responsive: true, displaylogo: false });
+        }
 
         async function uploadDocument() {
             const fileInput = document.getElementById('file-upload');
@@ -371,7 +482,7 @@
 
             try {
                 const res = await fetch(`${BACKEND_URL}/upload`, { method: "POST", body: formData });
-                const data = await res.json();
+                const data = await safeParseJson(res);
 
                 if (res.ok) {
                     if (isExcel) {
@@ -387,13 +498,14 @@
                     cardFilename.innerText = file.name;
                     
                     if (data.clean_data_path) {
-                        cardDetails.innerHTML = `Chunks: <strong>${data.chunks_created}</strong> (Doc ID: <code>${data.document_id}</code>)<br/><span style="color:#00ff88; font-size:11px;">Clean CSV: ${data.clean_data_path}</span>`;
+                        cardDetails.innerHTML = `Chunks: <strong>${formatMarkdown(String(data.chunks_created))}</strong> (Doc ID: <code>${formatMarkdown(String(data.document_id))}</code>)<br/><span style="color:#00ff88; font-size:11px;">Clean CSV: ${formatMarkdown(String(data.clean_data_path))}</span>`;
                     } else {
                         cardDetails.innerText = `Chunks Created: ${data.chunks_created} (Doc ID: ${data.document_id})`;
                     }
 
-                    // Save active document context for conversational RAG
+                    // Save active document context for conversational RAG and clear old chat turns
                     activeDocId = data.document_id;
+                    chatHistory = [];
                     if (isExcel || data.file_type === "xlsx" || data.file_type === "xlsm") {
                         const colsStr = (data.column_names || []).join(", ");
                         activeDocContext = `\n[Active Sensor Recording: ${file.name}, Rows: ${data.rows}, Columns: ${colsStr}]`;
@@ -457,23 +569,46 @@
                         cardCsvDetails.style.display = "none";
                     }
 
-                    chatLog.innerHTML += `<div class="sys-msg">Indexed <b>${file.name}</b> (${data.chunks_created} chunks). You can now ask questions about it.</div>`;
+                    chatLog.innerHTML += `<div class="sys-msg">Indexed <b>${formatMarkdown(file.name)}</b> (${data.chunks_created} chunks). You can now ask questions about it.</div>`;
                     chatLog.scrollTop = chatLog.scrollHeight;
                 } else {
                     statusDiv.innerText = "Error: " + (data.error?.message || data.detail || "Upload failed");
                     statusDiv.style.color = "#ff0055";
                 }
             } catch (err) {
+                if (isPageUnloading || err?.name === 'AbortError') return;
                 statusDiv.innerText = `Failed to connect to backend (${BACKEND_URL}).`;
                 statusDiv.style.color = "#ff0055";
             }
         }
         
-        function stopSystem(message) {
+        function releaseAudioResources() {
             if (currentAudio) {
                 currentAudio.pause();
                 currentAudio.currentTime = 0;
                 currentAudio = null;
+            }
+            if (currentAudioUrl) {
+                URL.revokeObjectURL(currentAudioUrl);
+                currentAudioUrl = null;
+            }
+        }
+
+        function stopSystem(message) {
+            playbackToken++;
+            clearTimeout(silenceTimer);
+            releaseAudioResources();
+            if ('speechSynthesis' in window) {
+                window.speechSynthesis.cancel();
+            }
+            if (micScriptNode) {
+                micScriptNode.onaudioprocess = null;
+                try { micScriptNode.disconnect(); } catch (_) {}
+                micScriptNode = null;
+            }
+            if (micAudioContext) {
+                try { micAudioContext.close(); } catch (_) {}
+                micAudioContext = null;
             }
             if (mediaRecorder && mediaRecorder.state !== 'inactive') {
                 mediaRecorder.stop();
@@ -482,7 +617,7 @@
                 localStream.getTracks().forEach(track => track.stop());
                 localStream = null;
             }
-            chatLog.innerHTML += `<div class="ai-msg" style="color: #ffaa00"><b>SYSTEM:</b> ${message}</div>`;
+            chatLog.innerHTML += `<div class="ai-msg" style="color: #ffaa00"><b>SYSTEM:</b> ${formatMarkdown(message)}</div>`;
             chatLog.scrollTop = chatLog.scrollHeight;
             statusEl.innerText = "System Stopped. Click the avatar (or orb) to restart.";
             orb.className = "orb";
@@ -508,25 +643,25 @@
                 localStream = await navigator.mediaDevices.getUserMedia({ audio: true });
                 
                 mediaRecorder = new MediaRecorder(localStream);
-                mediaRecorder.ondataavailable = e => { audioChunks.push(e.data); };
+                mediaRecorder.ondataavailable = e => { if (e.data && e.data.size > 0) audioChunks.push(e.data); };
                 mediaRecorder.onstop = processAudio;
                 
-                const audioContext = new (window.AudioContext || window.webkitAudioContext)();
-                const analyser = audioContext.createAnalyser();
-                const microphone = audioContext.createMediaStreamSource(localStream);
-                const javascriptNode = audioContext.createScriptProcessor(2048, 1, 1);
+                micAudioContext = new (window.AudioContext || window.webkitAudioContext)();
+                const analyser = micAudioContext.createAnalyser();
+                const microphone = micAudioContext.createMediaStreamSource(localStream);
+                micScriptNode = micAudioContext.createScriptProcessor(2048, 1, 1);
                 
                 analyser.smoothingTimeConstant = 0.8;
                 analyser.fftSize = 1024;
                 
                 microphone.connect(analyser);
-                analyser.connect(javascriptNode);
-                javascriptNode.connect(audioContext.destination);
+                analyser.connect(micScriptNode);
+                micScriptNode.connect(micAudioContext.destination);
                 
                 statusEl.innerText = "Listening... (Auto-stops on silence)";
                 orb.className = "orb listening";
                 
-                javascriptNode.onaudioprocess = function() {
+                micScriptNode.onaudioprocess = function() {
                     if (isSpeaking) return; 
                     if (!isSystemActive) return; 
                     
@@ -536,24 +671,24 @@
                     for (let i = 0; i < array.length; i++) { values += (array[i]); }
                     const average = values / array.length;
                     
-                    if (average > 15) {
+                    if (average > 10) {
                         clearTimeout(silenceTimer);
-                        if (!isRecording) {
+                        if (!isRecording && mediaRecorder && mediaRecorder.state === 'inactive') {
                             audioChunks = [];
-                            mediaRecorder.start();
+                            mediaRecorder.start(250);
                             isRecording = true;
                             orb.style.transform = "scale(1.2)";
                         }
                         
                         silenceTimer = setTimeout(() => {
-                            if (isRecording) {
+                            if (isRecording && mediaRecorder && mediaRecorder.state === 'recording') {
                                 mediaRecorder.stop();
                                 isRecording = false;
                                 orb.style.transform = "scale(1)";
                                 statusEl.innerText = "Processing...";
                                 orb.className = "orb thinking";
                             }
-                        }, 1500);
+                        }, 1800);
                     }
                 }
             } catch (err) {
@@ -562,23 +697,77 @@
             }
         }
 
+        async function submitTextQuery() {
+            const inputEl = document.getElementById('text-query-input');
+            const text = (inputEl?.value || "").trim();
+            if (!text) return;
+            inputEl.value = "";
+            chatLog.innerHTML += `<div class="user-msg"><b>YOU:</b> ${formatMarkdown(text)}</div>`;
+            chatLog.scrollTop = chatLog.scrollHeight;
+            isSpeaking = true;
+            orb.className = "orb thinking";
+            try {
+                await sendChatTurn(text, isSystemActive);
+            } catch (err) {
+                if (isPageUnloading || err?.name === 'AbortError') return;
+                console.error(err);
+                chatLog.innerHTML += `<div class="ai-msg" style="color:red">Error: ${formatMarkdown(err.message || "Communicating with backend.")}</div>`;
+                isSpeaking = false;
+                if (isSystemActive) resetListening();
+                else {
+                    orb.className = "orb";
+                    statusEl.innerText = "Click the avatar (or orb) to start";
+                }
+            }
+        }
+
+        async function sendChatTurn(text, resumeMicOnDone) {
+            const token = ++playbackToken;
+            statusEl.innerText = "Thinking...";
+            const chatRes = await fetch(`${BACKEND_URL}/api/chat`, {
+                method: "POST", headers: {"Content-Type": "application/json"},
+                body: JSON.stringify({
+                    message: text,
+                    document_id: activeDocId || null,
+                    chat_history: chatHistory.slice(-4)
+                })
+            });
+            const chatData = await safeParseJson(chatRes);
+            const answer = chatData.answer || ("Error: " + extractErrorMessage(chatData, "No response generated."));
+            if (token !== playbackToken) return;
+
+            chatHistory.push({ role: "user", content: text });
+            chatHistory.push({ role: "assistant", content: answer });
+            if (chatHistory.length > 10) chatHistory = chatHistory.slice(-10);
+
+            await speakAndPrintSynced(answer, chatData.fig, resumeMicOnDone, token);
+        }
+
         async function processAudio() {
             if (!isSystemActive) return;
+            if (!audioChunks.length) { resetListening(); return; }
             isSpeaking = true;
-            
-            const audioBlob = new Blob(audioChunks, { type: 'audio/wav' });
+
+            const recMime = (mediaRecorder && mediaRecorder.mimeType) ? mediaRecorder.mimeType : (audioChunks[0]?.type || "audio/webm");
+            const audioBlob = new Blob(audioChunks, { type: recMime });
+            if (audioBlob.size < 1200) { resetListening(); return; }
+            const ext = recMime.includes("ogg") ? "ogg" : recMime.includes("wav") ? "wav" : "webm";
+
             const formData = new FormData();
-            formData.append("audio", audioBlob, "mic.wav");
+            formData.append("audio", audioBlob, `mic.${ext}`);
             
             try {
                 // 1. Transcribe
                 const sttRes = await fetch(`${BACKEND_URL}/transcribe`, { method: "POST", body: formData });
-                const sttData = await sttRes.json();
+                const sttData = await safeParseJson(sttRes);
+                if (!sttRes.ok) {
+                    throw new Error(extractErrorMessage(sttData, "Transcription failed"));
+                }
                 const text = sttData.text ? sttData.text.trim() : "";
                 
                 if (!text) { resetListening(); return; }
                 
-                chatLog.innerHTML += `<div class="user-msg"><b>YOU:</b> ${text}</div>`;
+                chatLog.innerHTML += `<div class="user-msg"><b>YOU:</b> ${formatMarkdown(text)}</div>`;
                 chatLog.scrollTop = chatLog.scrollHeight;
                 
                 // Shutdown check
@@ -588,66 +777,213 @@
                     return;
                 }
                 
-                // 2. LLM Chat
-                statusEl.innerText = "Thinking...";
-                const chatRes = await fetch(`${BACKEND_URL}/api/chat`, {
-                    method: "POST", headers: {"Content-Type": "application/json"},
-                    body: JSON.stringify({
-                        message: text + (activeDocContext || ""),
-                        document_id: activeDocId || ""
-                    })
-                });
-                const chatData = await chatRes.json();
-                const answer = chatData.answer || (chatData.error?.message ? "Error: " + chatData.error.message : "No response generated.");
-                
-                if (!isSystemActive) return;
-                
-                chatLog.innerHTML += `<div class="ai-msg"><b>AI:</b> ${formatMarkdown(answer)}</div>`;
+                // 2. LLM Chat + Synchronized Sentence-Pipelined TTS & Reveal
+                await sendChatTurn(text, true);
 
-                if (chatData.fig) {
-                    const plotDiv = document.createElement('div');
-                    plotDiv.style.width = "100%";
-                    plotDiv.style.height = "350px";
-                    plotDiv.style.marginTop = "10px";
-                    plotDiv.style.marginBottom = "20px";
-                    plotDiv.id = 'plot-' + Date.now();
-                    chatLog.appendChild(plotDiv);
-                    try {
-                        const fig = typeof chatData.fig === 'string' ? JSON.parse(chatData.fig) : chatData.fig;
-                        Plotly.newPlot(plotDiv.id, fig.data, fig.layout, {responsive: true});
-                    } catch (e) {
-                        console.warn("Could not render chart", e);
-                    }
-                }
-                chatLog.scrollTop = chatLog.scrollHeight;
-                
-                // 3. TTS Speak
-                statusEl.innerText = "Speaking... (Click the avatar (or orb) to pause system)";
-                const ttsRes = await fetch(`${BACKEND_URL}/speak`, {
-                    method: "POST", headers: {"Content-Type": "application/json"},
-                    body: JSON.stringify({message: answer})
-                });
-                const ttsData = await ttsRes.json();
-                
-                if (!isSystemActive) return;
-                
-                if (ttsData.audio_base64) {
-                    currentAudio = new Audio("data:" + ttsData.content_type + ";base64," + ttsData.audio_base64);
-                    if (window.avatarSpeak) avatarSpeak(currentAudio);
-                    currentAudio.play();
-                    
-                    currentAudio.onended = () => { 
-                        currentAudio = null;
-                        if (isSystemActive) resetListening(); 
-                    };
-                } else {
-                    if (isSystemActive) resetListening();
-                }
-                
             } catch (err) {
+                if (isPageUnloading || err?.name === 'AbortError') return;
                 console.error(err);
-                chatLog.innerHTML += `<div class="user-msg" style="color:red">Error communicating with backend.</div>`;
+                chatLog.innerHTML += `<div class="ai-msg" style="color:red">Error: ${formatMarkdown(err.message || "Communicating with backend.")}</div>`;
                 if (isSystemActive) resetListening();
+            }
+        }
+
+        function splitIntoSentences(text) {
+            const clean = (text || "").trim();
+            if (!clean) return [];
+            const rawParts = clean.split(/(?<=[.!?])\s+(?=[A-Z0-9*"`(])|\n+/);
+            const merged = [];
+            for (const part of rawParts) {
+                const trimmed = part.trim();
+                if (!trimmed) continue;
+                if (merged.length > 0 && merged[merged.length - 1].length < 24) {
+                    merged[merged.length - 1] += " " + trimmed;
+                } else {
+                    merged.push(trimmed);
+                }
+            }
+            return merged.length ? merged : [clean];
+        }
+
+        async function fetchSentenceSpeech(sentence) {
+            try {
+                const res = await fetch(`${BACKEND_URL}/speak`, {
+                    method: "POST",
+                    headers: {"Content-Type": "application/json"},
+                    body: JSON.stringify({message: sentence})
+                });
+                const data = await safeParseJson(res);
+                if (res.ok && data.audio_base64) {
+                    return data;
+                }
+            } catch (e) {
+                console.warn("Sentence TTS fetch failed", e);
+            }
+            return { audio_base64: "", content_type: "" };
+        }
+
+        function appendChatFigure(figData) {
+            if (!figData) return;
+            const plotDiv = document.createElement('div');
+            plotDiv.style.width = "100%";
+            plotDiv.style.height = "350px";
+            plotDiv.style.marginTop = "10px";
+            plotDiv.style.marginBottom = "20px";
+            plotDiv.id = 'plot-' + Date.now();
+            chatLog.appendChild(plotDiv);
+            try {
+                const fig = typeof figData === 'string' ? JSON.parse(figData) : figData;
+                renderPlotlyChart(plotDiv.id, fig);
+            } catch (e) {
+                console.warn("Could not render chart", e);
+            }
+            chatLog.scrollTop = chatLog.scrollHeight;
+        }
+
+        function playAudioWithSyncedText(ttsData, streamSpan, completedPrefix, sentenceText, token) {
+            return new Promise((resolve) => {
+                releaseAudioResources();
+                const audioBlob = b64toBlob(ttsData.audio_base64, ttsData.content_type || "audio/wav");
+                const audioUrl = URL.createObjectURL(audioBlob);
+                currentAudioUrl = audioUrl;
+                currentAudio = new Audio(audioUrl);
+
+                const words = sentenceText.split(/(\s+)/);
+                let revealedCount = 0;
+                let rafId = null;
+
+                const updateReveal = (fraction) => {
+                    const targetCount = Math.max(1, Math.min(words.length, Math.ceil(fraction * words.length)));
+                    if (targetCount !== revealedCount) {
+                        revealedCount = targetCount;
+                        const partial = words.slice(0, targetCount).join("");
+                        const joined = completedPrefix ? (completedPrefix + " " + partial) : partial;
+                        streamSpan.innerHTML = formatMarkdown(joined);
+                        chatLog.scrollTop = chatLog.scrollHeight;
+                    }
+                };
+
+                const tick = () => {
+                    if (!currentAudio || token !== playbackToken) return;
+                    const dur = Number.isFinite(currentAudio.duration) && currentAudio.duration > 0
+                        ? currentAudio.duration
+                        : Math.max(1.2, sentenceText.length / 15);
+                    const progress = Math.min(1, Math.max(0.05, currentAudio.currentTime / dur));
+                    updateReveal(progress);
+                    if (!currentAudio.paused && !currentAudio.ended) {
+                        rafId = requestAnimationFrame(tick);
+                    }
+                };
+
+                const finish = () => {
+                    if (rafId) cancelAnimationFrame(rafId);
+                    releaseAudioResources();
+                    const fullJoined = completedPrefix ? (completedPrefix + " " + sentenceText) : sentenceText;
+                    streamSpan.innerHTML = formatMarkdown(fullJoined);
+                    chatLog.scrollTop = chatLog.scrollHeight;
+                    resolve();
+                };
+
+                currentAudio.addEventListener('playing', () => {
+                    rafId = requestAnimationFrame(tick);
+                }, { once: true });
+                currentAudio.addEventListener('pause', () => {
+                    if (token !== playbackToken) finish();
+                }, { once: true });
+                currentAudio.addEventListener('ended', finish, { once: true });
+                currentAudio.addEventListener('error', finish, { once: true });
+
+                if (window.avatarSpeak) avatarSpeak(currentAudio);
+                const playPromise = currentAudio.play();
+                if (playPromise && playPromise.catch) {
+                    playPromise.catch(() => finish());
+                }
+            });
+        }
+
+        function speakWebFallbackWithReveal(streamSpan, completedPrefix, sentenceText) {
+            return new Promise((resolve) => {
+                if ('speechSynthesis' in window && window.avatarSpeakText) {
+                    window.avatarSpeakText(
+                        sentenceText,
+                        () => {
+                            const fullJoined = completedPrefix ? (completedPrefix + " " + sentenceText) : sentenceText;
+                            streamSpan.innerHTML = formatMarkdown(fullJoined);
+                            chatLog.scrollTop = chatLog.scrollHeight;
+                            resolve();
+                        },
+                        (charIdx) => {
+                            const partial = sentenceText.slice(0, Math.max(1, charIdx));
+                            const joined = completedPrefix ? (completedPrefix + " " + partial) : partial;
+                            streamSpan.innerHTML = formatMarkdown(joined);
+                            chatLog.scrollTop = chatLog.scrollHeight;
+                        }
+                    );
+                } else {
+                    const fullJoined = completedPrefix ? (completedPrefix + " " + sentenceText) : sentenceText;
+                    streamSpan.innerHTML = formatMarkdown(fullJoined);
+                    chatLog.scrollTop = chatLog.scrollHeight;
+                    resolve();
+                }
+            });
+        }
+
+        async function speakAndPrintSynced(answer, figData, resumeMicOnDone, token) {
+            const sentences = splitIntoSentences(answer);
+            if (!sentences.length) {
+                isSpeaking = false;
+                if (resumeMicOnDone && isSystemActive) resetListening();
+                else if (!isSystemActive) {
+                    orb.className = "orb";
+                    statusEl.innerText = "Click the avatar (or orb) to start";
+                }
+                return;
+            }
+
+            // Prepare first sentence audio BEFORE creating the text bubble so text and voice start together
+            statusEl.innerText = "Preparing voice...";
+            const speechPromises = new Array(sentences.length);
+            speechPromises[0] = fetchSentenceSpeech(sentences[0]);
+            const firstAudio = await speechPromises[0];
+            if (token !== playbackToken) return;
+
+            // Render chat container right as speech begins, then stream words as each sentence speaks
+            const msgDiv = document.createElement('div');
+            msgDiv.className = 'ai-msg';
+            msgDiv.innerHTML = '<b>AI:</b> <span class="ai-stream-text"></span>';
+            chatLog.appendChild(msgDiv);
+            const streamSpan = msgDiv.querySelector('.ai-stream-text');
+            appendChatFigure(figData);
+            chatLog.scrollTop = chatLog.scrollHeight;
+
+            statusEl.innerText = isSystemActive
+                ? "Speaking... (Click the avatar (or orb) to pause system)"
+                : "Speaking...";
+            let completedPrefix = "";
+
+            for (let i = 0; i < sentences.length; i++) {
+                if (token !== playbackToken) return;
+                // Keep the next sentence prefetching in the background while sentence i plays
+                if (i + 1 < sentences.length && !speechPromises[i + 1]) {
+                    speechPromises[i + 1] = fetchSentenceSpeech(sentences[i + 1]);
+                }
+                const ttsData = i === 0 ? firstAudio : await speechPromises[i];
+                if (token !== playbackToken) return;
+
+                if (ttsData && ttsData.audio_base64) {
+                    await playAudioWithSyncedText(ttsData, streamSpan, completedPrefix, sentences[i], token);
+                } else {
+                    await speakWebFallbackWithReveal(streamSpan, completedPrefix, sentences[i]);
+                }
+                completedPrefix = completedPrefix ? (completedPrefix + " " + sentences[i]) : sentences[i];
+            }
+
+            isSpeaking = false;
+            if (resumeMicOnDone && isSystemActive) {
+                resetListening();
+            } else if (!isSystemActive) {
+                orb.className = "orb";
+                statusEl.innerText = "Click the avatar (or orb) to start";
             }
         }
         
@@ -678,7 +1014,7 @@
 
             try {
                 const res = await fetch(`${BACKEND_URL}/analyze_csv`, { method: "POST", body: formData });
-                const data = await res.json();
+                const data = await safeParseJson(res);
 
                 if (res.ok) {
                     statusEl.innerText = "Chart generated successfully!";
@@ -702,23 +1038,31 @@
                     
                     // Render Plotly chart
                     const fig = JSON.parse(data.fig_json);
-                    Plotly.newPlot(plotDiv.id, fig.data, fig.layout, {responsive: true});
+                    renderPlotlyChart(plotDiv.id, fig);
                     
                     chatLog.scrollTop = chatLog.scrollHeight;
 
-                    // Play audio
+                    // Play audio (or fall back to browser speech synthesis when empty)
                     if (data.audio_base64) {
                         const audioBlob = b64toBlob(data.audio_base64, data.content_type);
                         const audioUrl = URL.createObjectURL(audioBlob);
-                        if (currentAudio) currentAudio.pause();
+                        releaseAudioResources();
+                        currentAudioUrl = audioUrl;
                         currentAudio = new Audio(audioUrl);
+                        currentAudio.addEventListener('ended', releaseAudioResources, { once: true });
                         if (window.avatarSpeak) avatarSpeak(currentAudio);
-                        currentAudio.play();
+                        const playPromise = currentAudio.play();
+                        if (playPromise && playPromise.catch) {
+                            playPromise.catch(() => releaseAudioResources());
+                        }
+                    } else if ('speechSynthesis' in window && window.avatarSpeakText) {
+                        window.avatarSpeakText(data.explanation || "Chart generated.");
                     }
                 } else {
-                    statusEl.innerText = "Error: " + (data.detail || "Analysis failed");
+                    statusEl.innerText = "Error: " + (data.error?.message || data.detail || "Analysis failed");
                 }
             } catch (err) {
+                if (isPageUnloading || err?.name === 'AbortError') return;
                 console.error(err);
                 statusEl.innerText = "Failed to generate chart.";
             }
@@ -811,6 +1155,37 @@
             const off = () => { speaking = false; refresh(); };
             audio.addEventListener('playing', on);
             ['ended', 'pause', 'error', 'emptied'].forEach(ev => audio.addEventListener(ev, off));
+        };
+
+        window.avatarSpeakText = function (text, onDone, onProgress) {
+            if (!('speechSynthesis' in window) || !text) {
+                if (onDone) onDone();
+                return;
+            }
+            try {
+                window.speechSynthesis.cancel();
+                const utter = new SpeechSynthesisUtterance(text);
+                utter.onstart = () => { speaking = true; analysing = false; refresh(); };
+                if (typeof onProgress === 'function') {
+                    utter.onboundary = (ev) => {
+                        if (typeof ev.charIndex === 'number') {
+                            onProgress(ev.charIndex + (ev.charLength || 1));
+                        }
+                    };
+                }
+                const finish = () => {
+                    speaking = false;
+                    refresh();
+                    if (onDone) onDone();
+                };
+                utter.onend = finish;
+                utter.onerror = finish;
+                window.speechSynthesis.speak(utter);
+            } catch (e) {
+                speaking = false;
+                refresh();
+                if (onDone) onDone();
+            }
         };
 
         // ---- state ----------------------------------------------------------

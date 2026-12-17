@@ -1,0 +1,5 @@
+{
+  "name": "ttb-bug-hunter",
+  "author": "Talking to Bridges",
+  "description": "Local bug-hunting agent profile, Playwright browser MCP, static security/AST scanner, and E2E runtime audit toolkit for Talking to Bridges."
+}

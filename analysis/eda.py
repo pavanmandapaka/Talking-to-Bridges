@@ -274,7 +274,7 @@ class SensorEDA:
         representative_data: Dict[str, pd.DataFrame] = {}
 
         # Track representative samples per category for visualization
-        categories_sought = {
+        categories_sought: Dict[str, Optional[str]] = {
             "Undamaged": None,
             "1mm": None,
             "2mm": None,
@@ -357,7 +357,7 @@ class SensorEDA:
         records = []
 
         for sensor in SENSOR_COLUMNS:
-            row = {"Sensor": sensor}
+            row: Dict[str, Any] = {"Sensor": sensor}
             for stat in ("mean", "std", "min", "median", "max", "p2p", "rms"):
                 col_name = f"{sensor}_{stat}"
                 if col_name in df.columns:

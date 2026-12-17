@@ -1,0 +1,28 @@
+services:
+  bug-hunter:
+    build:
+      context: .
+      dockerfile: Dockerfile.bug-hunter
+    container_name: ttb-bug-hunter-runner
+    working_dir: /workspace
+    volumes:
+      - .:/workspace
+      # Enforce read-only protection on original sensor datasets and vector DB
+      - ./data:/workspace/data:ro
+    env_file:
+      - .env
+    command: ["python", ".agents/plugins/ttb-bug-hunter/skills/bug-hunter/scripts/run_bug_audit.py"]
+
+  api-sandbox:
+    build:
+      context: .
+      dockerfile: Dockerfile.bug-hunter
+    container_name: ttb-api-sandbox
+    ports:
+      - "8000:8000"
+    volumes:
+      - .:/workspace
+      - ./data:/workspace/data:ro
+    env_file:
+      - .env
+    command: ["python", "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
